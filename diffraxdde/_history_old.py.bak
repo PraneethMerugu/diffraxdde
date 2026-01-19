@@ -1,0 +1,1287 @@
+import jax
+import jax.numpy as jnp
+import numpy as np
+import equinox as eqx
+from typing import Optional
+from jaxtyping import Array, Float, Int, Bool
+
+from ._typing import typechecked
+
+__all__ = ["AbstractHistory", "RingHistory"]
+
+class AbstractHistory(eqx.Module):
+    def update(self, t: Float[Array, ""], y: Float[Array, "*state"], dy: Float[Array, "*state"]) -> "AbstractHistory":
+        raise NotImplementedError
+
+    def evaluate(self, t: Float[Array, ""], **kwargs) -> Float[Array, "*state"]:
+        raise NotImplementedError
+
+class RingHistory(AbstractHistory):
+    # --- Pillar 1: The State ---
+    # We store (y, y') to enable Cubic Hermite Interpolation cheaply.
+    # Shapes are (class RingHistory(AbstractHistory):
+    data: Float[Array, "capacity dim"]
+    write_idx: Int[Array, ""]
+    total_steps: Int[Array, ""]
+    capacity: int = eqx.field(static=True)
+    state_shape: tuple = eqx.field(static=True)
+
+    def __init__(self, capacity: int, state_shape: tuple, data: Float[Array, "capacity dim"] = None, 
+                 write_idx: Int[Array, ""] = None, total_steps: Int[Array, ""] = None):
+        self.capacity = capacity
+        self.state_shape = state_shape
+        
+        # Calculate Flattened State Dimension
+        # Row layout: [t, y0...yn, d0...dn]
+        # Total columns: 1 + 2 * num_states
+        num_states = int(np.prod(state_shape))
+        dim = 1 + 2 * num_states
+        
+        self.data = data
+        if self.data is None:
+             self.data = jnp.zeros((capacity, dim))
+             self.data = self.data.at[:, 0].set(-jnp.inf)
+             
+        self.write_idx = write_idx if write_idx is not None else jnp.array(0)
+        self.total_steps = jnp.array(0) if total_steps is None else total_steps
+    
+    def __check_init__(self):
+        """Validate initialization parameters."""
+        if self.capacity <= 0:
+            raise ValueError(f"capacity must be positive, got {self.capacity}")
+        if not self.state_shape:
+            raise ValueError("state_shape must not be empty")
+
+    @property
+    @typechecked
+    def times(self) -> Float[Array, "capacity"]:
+        return self.data[:, 0]
+        
+    @property
+    @typechecked
+    def states(self) -> Float[Array, "capacity *state"]:
+        # Shape: (Capacity, *StateShape)
+        num_states = int(np.prod(self.state_shape))
+        flat = self.data[:, 1 : 1 + num_states]
+        if self.state_shape == ():
+            return flat.squeeze(-1)
+        return flat.reshape((self.capacity,) + self.state_shape)
+        
+    @property
+    def derivatives(self):
+        num_states = int(np.prod(self.state_shape))
+        flat = self.data[:, 1 + num_states : 1 + 2 * num_states]
+        if self.state_shape == ():
+            return flat.squeeze(-1)
+        return flat.reshape((self.capacity,) + self.state_shape)
+
+    # --- Pillar 2: The Logic ---
+    
+    @eqx.filter_jit
+    @typechecked
+    def update(self, t: Float[Array, ""], y: Float[Array, "*state"], dy: Float[Array, "*state"]) -> "RingHistory":
+        """
+        Functional update: Returns a NEW RingHistory with one new entry.
+        """
+        # Flatten inputs
+        y_flat = y.reshape(-1)
+        dy_flat = dy.reshape(-1)
+        
+        # Concatenate into row: [t, y..., dy...]
+        row = jnp.concatenate([t[None], y_flat, dy_flat])
+        
+        new_data = self.data.at[self.write_idx].set(row)
+        new_write_idx = (self.write_idx + 1) % self.capacity
+        new_total_steps = self.total_steps + 1
+        return eqx.tree_at(
+            lambda h: (h.data, h.write_idx, h.total_steps),
+            self,
+            (new_data, new_write_idx, new_total_steps)
+        )
+
+    @eqx.filter_jit
+    @typechecked
+    def evaluate(self, t: Float[Array, ""], search_method : str = "scan") -> Float[Array, "*state"]:
+        """
+        Retrieves y(t) using Cubic Hermite Interpolation.
+        """
+        # 1. Determine the logical order of the ring buffer
+        # If full, the oldest element is at write_idx.
+        # If not full, the oldest element is at 0.
+        is_full = self.total_steps >= self.capacity
+        start_idx = jnp.where(is_full, self.write_idx, 0)
+        count = jnp.minimum(self.total_steps, self.capacity)
+
+        # 2. Create a sorted view of times for searching
+        # We roll 'times' so the logical start is at index 0.
+        # We replace -inf with inf so empty slots appear at the end.
+        times = self.data[:, 0]
+        
+        shifted_times = jnp.roll(times, -start_idx)
+        search_times = jnp.where(shifted_times == -jnp.inf, jnp.inf, shifted_times)
+
+        # 3. Find the interval [t_i, t_{i+1}]
+        # Find i such that search_times[i] <= t <= search_times[i+1]
+        idx = jnp.searchsorted(search_times, t, side="right", method=search_method) - 1
+        
+        # Clamp index to valid range [0, count - 2]
+        # If count < 2, this clamps to 0, which handles the single-point edge case gracefully
+        idx = jnp.clip(idx, 0, jnp.maximum(0, count - 2).astype(idx.dtype))
+
+        # 4. Map logical indices back to physical ring buffer indices
+        idx_0 = (idx + start_idx) % self.capacity
+        # idx_1 = (idx + 1 + start_idx) % self.capacity # Can be computed inside
+
+        # Cast idx_0 to float to pass as differentiable argument (avoid TracerError with nondiff_argnums, and avoid Int Diff error)
+        return evaluate_core(self.data, t, idx_0.astype(jnp.float32), self.capacity, self.state_shape)
+
+
+
+
+# --- Implementation ---
+
+def _evaluate_impl(data, t, idx_0_f, capacity, state_shape):
+    idx_0 = idx_0_f.astype(jnp.int32)
+    cap = capacity
+    
+    idx_1 = (idx_0 + 1) % cap
+    
+    # 1. Gather Rows (Single memory op per index ideally)
+    row0 = data[idx_0]
+    row1 = data[idx_1]
+    
+    # 2. Split Rows
+    # Row: [t, y..., dy...]
+    num_states = int(np.prod(state_shape))
+    
+    t0 = row0[0]
+    y0_flat = row0[1:1+num_states]
+    d0_flat = row0[1+num_states:]
+    
+    t1 = row1[0]
+    y1_flat = row1[1:1+num_states]
+    d1_flat = row1[1+num_states:]
+    
+    # Reshape if needed (scalar assumption for now in logic below, but support vector)
+    # The logic below works with flat vectors too if state_shape is ()
+    y0 = y0_flat if state_shape != () else y0_flat[0]
+    y1 = y1_flat if state_shape != () else y1_flat[0]
+    d0 = d0_flat if state_shape != () else d0_flat[0]
+    d1 = d1_flat if state_shape != () else d1_flat[0]
+    
+    h = t1 - t0
+    h = jnp.where(h < 1e-9, 1.0, h)
+    
+    tau = (t - t0) / h
+    tau2 = tau * tau
+    tau3 = tau2 * tau
+
+    h00 = 2 * tau3 - 3 * tau2 + 1
+    h10 = tau3 - 2 * tau2 + tau
+    h01 = -2 * tau3 + 3 * tau2
+    h11 = tau3 - tau2
+
+    res = h00 * y0 + h10 * h * d0 + h01 * y1 + h11 * h * d1
+    
+    if state_shape != ():
+        return res.reshape(state_shape)
+    return res
+
+# _evaluate_abstract is not needed for pure python function (JAX infers it)
+
+# --- VJP Rule ---
+
+def _evaluate_fwd(data, t, idx_0_f, capacity, state_shape):
+    idx_0 = idx_0_f.astype(jnp.int32)
+    # Retrieve Primal inline-like or just call impl?
+    # We need intermediate values (h, tau) for residuals.
+    
+    cap = capacity
+    idx_1 = (idx_0 + 1) % cap
+    
+    # 1. Gather Rows
+    row0 = data[idx_0]
+    row1 = data[idx_1]
+    
+    # 2. Split Rows
+    num_states = int(np.prod(state_shape))
+    
+    t0 = row0[0]
+    y0_flat = row0[1:1+num_states]
+    d0_flat = row0[1+num_states:]
+    
+    t1 = row1[0]
+    y1_flat = row1[1:1+num_states]
+    d1_flat = row1[1+num_states:]
+    
+    y0 = y0_flat if state_shape != () else y0_flat[0]
+    y1 = y1_flat if state_shape != () else y1_flat[0]
+    d0 = d0_flat if state_shape != () else d0_flat[0]
+    d1 = d1_flat if state_shape != () else d1_flat[0]
+    
+    h = t1 - t0
+    h = jnp.where(h < 1e-9, 1.0, h)
+    inv_h = 1.0 / h
+    
+    tau = (t - t0) * inv_h
+    tau2 = tau * tau
+    tau3 = tau2 * tau
+
+    H00 = 2 * tau3 - 3 * tau2 + 1
+    H10 = tau3 - 2 * tau2 + tau
+    H01 = -2 * tau3 + 3 * tau2
+    H11 = tau3 - tau2
+
+    y = H00 * y0 + H10 * h * d0 + H01 * y1 + H11 * h * d1
+    
+    # Save optimized residuals
+    residuals = (t, t0, t1, y0, y1, d0, d1, idx_0, idx_1, capacity, data.shape, state_shape, h, inv_h, tau)
+    
+    if state_shape != ():
+        y = y.reshape(state_shape)
+        
+    return y, residuals
+
+def _evaluate_bwd(residuals, g):
+    t, t0, t1, y0, y1, d0, d1, idx_0, idx_1, capacity, data_shape, state_shape, h, inv_h, tau = residuals
+    
+    tau2 = tau * tau
+    tau3 = tau2 * tau
+    
+    H00 = 2 * tau3 - 3 * tau2 + 1
+    H10 = tau3 - 2 * tau2 + tau
+    H01 = -2 * tau3 + 3 * tau2
+    H11 = tau3 - tau2
+    
+    H00_p = 6*tau2 - 6*tau
+    H10_p = 3*tau2 - 4*tau + 1
+    H01_p = -6*tau2 + 6*tau
+    H11_p = 3*tau2 - 2*tau
+    
+    # Vector-Jacobian Products
+    sum_g_y0 = jnp.sum(g * y0)
+    sum_g_y1 = jnp.sum(g * y1)
+    sum_g_d0 = jnp.sum(g * d0)
+    sum_g_d1 = jnp.sum(g * d1)
+    
+    dL_dtau = (sum_g_y0 * H00_p + 
+               sum_g_d0 * h * H10_p + 
+               sum_g_y1 * H01_p + 
+               sum_g_d1 * h * H11_p)
+               
+    dL_dh_exp = (sum_g_d0 * H10 + sum_g_d1 * H11)
+    
+    # Output Gradients
+    
+    # w.r.t t
+    grad_t = dL_dtau * inv_h
+    
+    # w.r.t t0
+    grad_t0 = dL_dtau * ((tau - 1) * inv_h) - dL_dh_exp
+    
+    # w.r.t t1
+    grad_t1 = dL_dtau * (-tau * inv_h) + dL_dh_exp
+    
+    # w.r.t y0, y1, d0, d1
+    grad_y0 = g * H00
+    grad_y1 = g * H01
+    grad_d0 = g * (h * H10)
+    grad_d1 = g * (h * H11)
+    
+    # Reconstruct gradients for data array
+    # The data array is (capacity, dim), where dim = 1 + 2*num_states
+    # We need to create a zero array of data_shape and scatter the gradients into it.
+    
+    # Initialize zero gradients for data
+    grad_data = jnp.zeros(data_shape)
+    
+    # Flatten g for scattering
+    g_flat = g.reshape(-1) if state_shape != () else g
+    
+    # Calculate gradients for the elements within row0 and row1
+    # grad_t0, grad_y0, grad_d0
+    # grad_t1, grad_y1, grad_d1
+    
+    # For t0
+    grad_data = grad_data.at[idx_0, 0].add(grad_t0)
+    # For y0
+    grad_data = grad_data.at[idx_0, 1 : 1 + g_flat.shape[-1]].add(grad_y0.reshape(-1))
+    # For d0
+    grad_data = grad_data.at[idx_0, 1 + g_flat.shape[-1] :].add(grad_d0.reshape(-1))
+    
+    # For t1
+    grad_data = grad_data.at[idx_1, 0].add(grad_t1)
+    # For y1
+    grad_data = grad_data.at[idx_1, 1 : 1 + g_flat.shape[-1]].add(grad_y1.reshape(-1))
+    # For d1
+    grad_data = grad_data.at[idx_1, 1 + g_flat.shape[-1] :].add(grad_d1.reshape(-1))
+    
+    # Return gradients for (data, t, idx_0_f)
+    # idx_0_f is an integer index, so its gradient is None
+    return grad_data, grad_t, None
+
+# --- JVP Rule ---
+
+def _evaluate_jvp(capacity, state_shape, primals, tangents):
+    # OBSERVED BEHAVIOR: JAX passes nondiff args FIRST, then primals, then tangents.
+    
+    data, t, idx_0_f = primals
+    d_data, d_t, _ = tangents # Ignore d_idx_0
+
+    idx_0 = idx_0_f.astype(jnp.int32)
+    cap = capacity
+    
+    idx_1 = (idx_0 + 1) % cap
+    
+    # 1. Gather Rows Primal
+    row0 = data[idx_0]
+    row1 = data[idx_1]
+    
+    # 2. Gather Rows Tangent
+    d_row0 = d_data[idx_0]
+    d_row1 = d_data[idx_1]
+    
+    # Split
+    num_states = int(np.prod(state_shape))
+    
+    # Primal Extraction
+    t0 = row0[0]
+    y0_flat = row0[1:1+num_states]
+    d0_flat = row0[1+num_states:]
+    
+    t1 = row1[0]
+    y1_flat = row1[1:1+num_states]
+    d1_flat = row1[1+num_states:]
+    
+    y0 = y0_flat if state_shape != () else y0_flat[0]
+    y1 = y1_flat if state_shape != () else y1_flat[0]
+    d0 = d0_flat if state_shape != () else d0_flat[0]
+    d1 = d1_flat if state_shape != () else d1_flat[0]
+    
+    # Tangent Extraction
+    dt0 = d_row0[0]
+    dy0_flat = d_row0[1:1+num_states]
+    dd0_flat = d_row0[1+num_states:]
+    
+    dt1 = d_row1[0]
+    dy1_flat = d_row1[1:1+num_states]
+    dd1_flat = d_row1[1+num_states:]
+
+    dy0 = dy0_flat if state_shape != () else dy0_flat[0]
+    dy1 = dy1_flat if state_shape != () else dy1_flat[0]
+    dd0 = dd0_flat if state_shape != () else dd0_flat[0]
+    dd1 = dd1_flat if state_shape != () else dd1_flat[0]
+
+    # Shared computation
+    h = t1 - t0
+    h = jnp.where(h < 1e-9, 1.0, h)
+    inv_h = 1.0 / h
+    
+    tau = (t - t0) * inv_h
+    
+    # Basis functions
+    tau2 = tau * tau
+    tau3 = tau2 * tau
+    H00 = 2 * tau3 - 3 * tau2 + 1
+    H10 = tau3 - 2 * tau2 + tau
+    H01 = -2 * tau3 + 3 * tau2
+    H11 = tau3 - tau2
+    
+    # Primal Output
+    y_primal = H00 * y0 + H10 * h * d0 + H01 * y1 + H11 * h * d1
+    
+    # Derivatives of Basis w.r.t tau
+    # Factored forms for slight potential optimization
+    # H00_p = 6*tau*(tau-1)
+    H00_p = 6*tau2 - 6*tau
+    H10_p = 3*tau2 - 4*tau + 1
+    H01_p = -6*tau2 + 6*tau
+    H11_p = 3*tau2 - 2*tau
+    
+    # Partial w.r.t t
+    # dP/dt = dP/dtau * (1/h)
+    dP_dtau = H00_p*y0 + H10_p*h*d0 + H01_p*y1 + H11_p*h*d1
+    dP_dt = dP_dtau * inv_h
+    
+    # Partial w.r.t h
+    # dP/dh = H10*d0 + H11*d1
+    dP_dh_explicit = H10*d0 + H11*d1
+    
+    # Partial w.r.t t0
+    # dP/dt0 = dP/dtau * (tau - 1)/h - dP/dh
+    dP_dt0 = dP_dtau * ((tau - 1) * inv_h) - dP_dh_explicit
+    
+    # Partial w.r.t t1
+    # dP/dt1 = dP/dtau * (-tau * inv_h) + dP/dh
+    dP_dt1 = dP_dtau * (-tau * inv_h) + dP_dh_explicit
+    
+    # Total Tangent Sum
+    dot_P = (dP_dt * d_t + 
+             dP_dt0 * dt0 + dP_dt1 * dt1 + 
+             H00 * dy0 + H01 * dy1 + 
+             (H10 * h) * dd0 + (H11 * h) * dd1)
+             
+    if state_shape != ():
+        y_primal = y_primal.reshape(state_shape)
+        dot_P = dot_P.reshape(state_shape)
+        
+    return y_primal, dot_P
+
+
+
+# --- VJP Rule ---
+
+
+# 1. Inner: Custom VJP
+_evaluate_core_vjp = jax.custom_vjp(_evaluate_impl, nondiff_argnums=(3, 4))
+_evaluate_core_vjp.defvjp(_evaluate_fwd, _evaluate_bwd)
+
+# 2. Outer: Custom JVP (wrapping the VJP-enabled function)
+evaluate_core = jax.custom_jvp(_evaluate_core_vjp, nondiff_argnums=(3, 4))
+import jax.numpy as jnp
+import equinox as eqx
+import diffrax
+from typing import Callable, Any, Optional
+from jaxtyping import Array, Float, Int, PyTree
+
+from ._typing import typechecked
+
+__all__ = ["DenseHistory", "FunctionHistory", "CompositeHistory"]
+
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+def _interpolation_uses_k(interpolation_cls: Any) -> bool:
+    """
+    Determine if an interpolation class requires 'k' coefficients.
+    
+    Uses introspection on the class signature rather than brittle string matching.
+    
+    Args:
+        interpolation_cls: The interpolation class (or bound method like from_k)
+        
+    Returns:
+        True if the interpolation requires k coefficients, False otherwise
+    """
+    import inspect
+    
+    # Handle bound methods (like ThirdOrderHermitePolynomialInterpolation.from_k)
+    if hasattr(interpolation_cls, '__self__'):
+        # It's a bound method, check the underlying class
+        return True  # from_k methods require k
+    
+    # Check init signature for 'k' parameter
+    try:
+        sig = inspect.signature(interpolation_cls.__init__)
+        return 'k' in sig.parameters
+    except (ValueError, TypeError):
+        # Fallback: check class name
+        name = getattr(interpolation_cls, '__name__', str(interpolation_cls))
+        return 'Linear' not in name
+
+
+# =============================================================================
+# FunctionHistory: Pre-t0 history from user function
+# =============================================================================
+
+class FunctionHistory(eqx.Module):
+    """
+    History defined by a user-provided function.
+    
+    Used for initial conditions before t0 in DDE problems, where the
+    history φ(t) for t < t0 is typically given analytically.
+    
+    Supports both flat arrays and PyTree outputs.
+    
+    Example:
+        >>> # Flat array
+        >>> history = FunctionHistory(lambda t: jnp.ones(2), state_dim=2)
+        >>> # PyTree
+        >>> def hist_fn(t): return {'pos': jnp.array([1.0]), 'vel': jnp.array([0.0])}
+        >>> history = FunctionHistory(hist_fn, y0_sample={'pos': jnp.array([1.0]), 'vel': jnp.array([0.0])})
+    """
+    func: Callable[[Float[Array, ""]], PyTree[Array]] = eqx.field(static=True)
+    state_dim: int = eqx.field(static=True, default=None)
+    dfunc: Optional[Callable[[Float[Array, ""]], PyTree[Array]]] = eqx.field(static=True, default=None)
+    treedef: Any = eqx.field(static=True, default=None)
+    leaf_shapes: tuple[tuple[int, ...],  ...] = eqx.field(static=True, default=None)
+    
+    def __init__(
+        self,
+        func: Callable,
+        dfunc: Optional[Callable] = None,
+        state_dim: int = None,
+        y0_sample: PyTree[Array] = None,
+    ):
+        self.func = func
+        self.dfunc = dfunc
+        
+        # Infer structure from sample if provided
+        if y0_sample is not None:
+            flat_leaves, treedef = jax.tree.flatten(y0_sample)
+            leaf_shapes = tuple(tuple(int(s) for s in leaf.shape) for leaf in flat_leaves)
+            state_dim = sum(leaf.size for leaf in flat_leaves)
+            self.treedef = treedef
+            self.leaf_shapes = leaf_shapes
+            self.state_dim = state_dim
+        else:
+            if state_dim is None:
+                raise ValueError("Either state_dim or y0_sample must be provided")
+            self.state_dim = state_dim
+            self.treedef = None
+            self.leaf_shapes = None
+    
+    def __check_init__(self):
+        """Validate initialization parameters."""
+        if self.state_dim is not None and self.state_dim <= 0:
+            raise ValueError(f"state_dim must be positive, got {self.state_dim}")
+    
+    @typechecked
+    def evaluate(self, t: Float[Array, ""]) -> PyTree[Array]:
+        """Evaluate the history function at time t."""
+        result = self.func(t)
+        # Result is already in the correct structure from the user function
+        # No need to reshape if it's a PyTree
+        if self.treedef is None:
+            # Flat array case - ensure correct shape
+            return jnp.atleast_1d(result).reshape(self.state_dim)
+        else:
+            # PyTree case - return as-is
+            return result
+
+    @typechecked
+    def evaluate_derivative(self, t: Float[Array, ""]) -> PyTree[Array]:
+        """
+        Evaluate the derivative of the history function at time t.
+        
+        If dfunc is provided, uses that. Otherwise, uses finite differences.
+        """
+        if self.dfunc is not None:
+            result = self.dfunc(t)
+            if self.treedef is None:
+                return jnp.atleast_1d(result).reshape(self.state_dim)
+            else:
+                return result
+        else:
+            # Fallback to finite differences
+            eps = jnp.maximum(1e-8, jnp.abs(t) * 1e-8)
+            y_plus = self.func(t + eps)
+            y_minus = self.func(t - eps)
+            
+            if self.treedef is None:
+                result = (y_plus - y_minus) / (2 * eps)
+                return jnp.atleast_1d(result).reshape(self.state_dim)
+            else:
+                # PyTree finite difference
+                return jax.tree.map(lambda yp, ym: (yp - ym) / (2 * eps), y_plus, y_minus)
+
+
+# =============================================================================
+# DenseHistory: Ring buffer with Diffrax interpolation
+# =============================================================================
+
+class DenseHistory(eqx.Module):
+    """
+    Ring buffer storing Diffrax dense output for history interpolation.
+    
+    Supports both flat array states and arbitrary PyTree structures (dicts, tuples,
+    nested structures). PyTrees are automatically flattened for storage and
+    unflattened on evaluation.
+    
+    Instead of storing (t, y, dy) and using custom Hermite interpolation,
+    this class stores the full dense_info from solver.step() and uses
+    Diffrax's native interpolation. This provides:
+    
+    - Higher-order interpolation (4th order for Tsit5 vs 3rd order Hermite)
+    - Automatic autodiff through Diffrax's built-in JVP/VJP
+    - PyTree support for complex state structures
+    - Less custom code to maintain
+    
+    Storage Layout (internal, always flat):
+        ts:     (capacity,)           - Step start times
+        t_ends: (capacity,)           - Step end times
+        y0s:    (capacity, state_dim) - Flattened state at step start
+        y1s:    (capacity, state_dim) - Flattened state at step end
+        ks:     (capacity, num_stages, state_dim) - Flattened RK stage coefficients
+    
+    Example:
+        >>> # Flat array state
+        >>> history = DenseHistory.create(capacity=100, y0=jnp.array([1.0, 2.0]))
+        >>> 
+        >>> # PyTree state (dict)
+        >>> history = DenseHistory.create(capacity=100, y0={'pos': jnp.array([1.0]), 'vel': jnp.array([0.0])})
+    """
+    # Storage arrays (all static shapes for JAX compatibility)
+    ts: Float[Array, "capacity"]
+    t_ends: Float[Array, "capacity"]
+    y0s: Float[Array, "capacity state_dim"]
+    y1s: Float[Array, "capacity state_dim"]
+    ks: Float[Array, "capacity num_stages state_dim"]
+    
+    # Ring buffer indices
+    write_idx: Int[Array, ""]
+    total_steps: Int[Array, ""]
+    
+    # Static configuration
+    capacity: int = eqx.field(static=True)
+    state_dim: int = eqx.field(static=True)  # Flattened dimension
+    num_stages: int = eqx.field(static=True)
+    interpolation_cls: Any = eqx.field(static=True)  # Solver's interpolation class
+    uses_k: bool = eqx.field(static=True)  # Whether interpolation uses k coefficients
+    treedef: Any = eqx.field(static=True, default=None)  # PyTree structure (None for flat arrays)
+    leaf_shapes: tuple[tuple[int, ...], ...] = eqx.field(static=True, default=None)  # Shapes of PyTree leaves
+    leaf_sizes: tuple[int, ...] = eqx.field(static=True, default=None)  # Sizes (products) of each leaf shape
+    
+    @classmethod
+    def create(
+        cls,
+        capacity: int,
+        y0: PyTree[Array] = None,
+        state_dim: int = None,
+        solver: diffrax.AbstractSolver = None,
+        num_stages: int = None,
+    ) -> "DenseHistory":
+        """
+        Factory method to create an empty DenseHistory buffer.
+        
+        Args:
+            capacity: Maximum number of steps to store
+            y0: Sample state for automatic dimension and PyTree structure inference.
+                Can be a flat array or any PyTree structure (dict, tuple, etc.).
+                Either y0 or state_dim must be provided.
+            state_dim: Dimension of the flattened state vector (for backward compatibility).
+                If both y0 and state_dim are provided, y0 takes precedence.
+            solver: Diffrax solver to extract interpolation class from.
+                    If None, defaults to Tsit5.
+            num_stages: Number of RK stages. If None, inferred from solver.
+            
+        Returns:
+            Empty DenseHistory ready for updates
+            
+        Example:
+            >>> # With sample state (recommended)
+            >>> history = DenseHistory.create(capacity=100, y0={'pos': jnp.array([1.0]), 'vel': jnp.array([0.0])})
+            >>> 
+            >>> # Legacy flat array API
+            >>> history = DenseHistory.create(capacity=100, state_dim=2)
+        """
+        # Validate inputs before creating arrays
+        if capacity is not None and capacity <= 0:
+            raise ValueError(f"capacity must be positive, got {capacity}")
+        
+        # Infer state_dim and treedef from y0 if provided
+        treedef = None
+        leaf_shapes = None
+        if y0 is not None:
+            flat_leaves, treedef = jax.tree.flatten(y0)
+            # Convert to pure Python tuples of ints for JAX hashability
+            leaf_shapes = tuple(tuple(int(s) for s in leaf.shape) for leaf in flat_leaves)
+            # Precompute sizes to avoid int() on traced arrays later
+            import numpy as np
+            leaf_sizes = tuple(int(np.prod(shape)) for shape in leaf_shapes)
+            state_dim = sum(leaf.size for leaf in flat_leaves)
+        elif state_dim is None:
+            raise ValueError("Either y0 or state_dim must be provided")
+        
+        # Validate state_dim
+        if state_dim <= 0:
+            raise ValueError(f"state_dim must be positive, got {state_dim}")
+        
+        # Default to Tsit5 if no solver provided
+        if solver is None:
+            solver = diffrax.Tsit5()
+        
+        # Get interpolation class from solver
+        interpolation_cls = solver.interpolation_cls
+        
+        # Infer num_stages from solver if not provided
+        if num_stages is None:
+            # Common stage counts for Diffrax solvers
+            # These are the k array sizes needed for dense interpolation
+            _SOLVER_STAGES = {
+                'Euler': 1,
+                'Heun': 2,
+                'Midpoint': 2,
+                'Ralston': 2,
+                'Bosh3': 4,
+                'Tsit5': 7,
+                'Dopri5': 7,
+                'Dopri8': 14,
+            }
+            solver_name = type(solver).__name__
+            num_stages = _SOLVER_STAGES.get(solver_name, 7)
+        
+        # Determine if interpolation uses k coefficients
+        # Check by inspecting the interpolation class signature
+        uses_k = _interpolation_uses_k(interpolation_cls)
+        
+        return cls(
+            ts=jnp.full(capacity, -jnp.inf),  # -inf marks empty slots
+            t_ends=jnp.full(capacity, -jnp.inf),
+            y0s=jnp.zeros((capacity, state_dim)),
+            y1s=jnp.zeros((capacity, state_dim)),
+            ks=jnp.zeros((capacity, num_stages, state_dim)),
+            write_idx=jnp.array(0),
+            total_steps=jnp.array(0),
+            capacity=capacity,
+            state_dim=state_dim,
+            num_stages=num_stages,
+            interpolation_cls=interpolation_cls,
+            uses_k=uses_k,
+            treedef=treedef,
+            leaf_shapes=leaf_shapes,
+            leaf_sizes=leaf_sizes if treedef is not None else None,
+        )
+    
+    def __check_init__(self):
+        """Validate initialization parameters."""
+        if self.capacity <= 0:
+            raise ValueError(f"capacity must be positive, got {self.capacity}")
+        if self.state_dim <= 0:
+            raise ValueError(f"state_dim must be positive, got {self.state_dim}")
+        if self.num_stages <= 0:
+            raise ValueError(f"num_stages must be positive, got {self.num_stages}")
+    
+    @classmethod
+    def from_solver_step(
+        cls,
+        capacity: int,
+        dense_info: dict[str, Any],
+        solver: diffrax.AbstractSolver,
+    ) -> "DenseHistory":
+        """
+        Create DenseHistory by introspecting an actual solver step.
+        
+        This is more robust than `create()` as it auto-detects dimensions
+        from the actual dense_info structure.
+        
+        Args:
+            capacity: Maximum number of steps to store
+            dense_info: Dict from a solver.step() call
+            solver: The solver that produced the dense_info
+            
+        Returns:
+            Empty DenseHistory with correct dimensions for this solver
+            
+        Example:
+            >>> _, _, dense_info, _, _ = solver.step(...)
+            >>> history = DenseHistory.from_solver_step(100, dense_info, solver)
+        """
+        y0 = dense_info['y0']
+        state_dim = y0.reshape(-1).shape[0]
+        
+        if 'k' in dense_info:
+            k = dense_info['k']
+            num_stages = k.shape[0]
+        else:
+            num_stages = 1
+        
+        interpolation_cls = solver.interpolation_cls
+        uses_k = 'k' in dense_info
+        
+        return cls(
+            ts=jnp.full(capacity, -jnp.inf),
+            t_ends=jnp.full(capacity, -jnp.inf),
+            y0s=jnp.zeros((capacity, state_dim)),
+            y1s=jnp.zeros((capacity, state_dim)),
+            ks=jnp.zeros((capacity, num_stages, state_dim)),
+            write_idx=jnp.array(0),
+            total_steps=jnp.array(0),
+            capacity=capacity,
+            state_dim=state_dim,
+            num_stages=num_stages,
+            interpolation_cls=interpolation_cls,
+            uses_k=uses_k,
+        )
+    
+    @eqx.filter_jit
+    @typechecked
+    def update(
+        self,
+        t0: Float[Array, ""],
+        t1: Float[Array, ""],
+        dense_info: dict[str, Any],
+    ) -> "DenseHistory":
+        """
+        Store a step's interpolation data in the ring buffer.
+        
+        PyTree inputs are automatically flattened for storage.
+        
+        Args:
+            t0: Step start time
+            t1: Step end time
+            dense_info: Dict from solver.step() containing {'y0', 'y1'} and optionally 'k'.
+                       Values can be PyTrees (will be flattened) or flat arrays.
+            
+        Returns:
+            New DenseHistory with the step added
+        """
+        # Extract and flatten state values
+        y0_raw = dense_info['y0']
+        y1_raw = dense_info['y1']
+        
+        # Flatten based on treedef if present
+        if self.treedef is not None:
+            y0_leaves, _ = jax.tree.flatten(y0_raw)
+            y1_leaves, _ = jax.tree.flatten(y1_raw)
+            y0 = jnp.concatenate([leaf.reshape(-1) for leaf in y0_leaves])
+            y1 = jnp.concatenate([leaf.reshape(-1) for leaf in y1_leaves])
+        else:
+            # Flat array case
+            y0 = jnp.atleast_1d(y0_raw).reshape(-1)
+            y1 = jnp.atleast_1d(y1_raw).reshape(-1)
+        
+        # Handle k: may not exist for simple solvers like Euler
+        if 'k' in dense_info:
+            k_raw = dense_info['k']
+            
+            if self.treedef is not None:
+                # k is PyTree of shape (num_stages, *pytree_structure)
+                # Need to flatten each stage
+                # Actually, k from diffrax should already be structured appropriately
+                # Let's check the structure: k should be (num_stages,) pytree
+                # We need to flatten to (num_stages, state_dim)
+                k_leaves, _ = jax.tree.flatten(k_raw)
+                # k_leaves should be list of arrays, each of shape (num_stages, ...)
+                # We need to transpose and flatten
+                k = jnp.concatenate([leaf.reshape(leaf.shape[0], -1) for leaf in k_leaves], axis=1)
+            else:
+                k = k_raw
+                if k.ndim == 1:
+                    # Scalar state: k is (num_stages,) -> reshape to (num_stages, 1)
+                    k = k[:, None]
+            
+            # Pad k to num_stages if solver uses fewer stages
+            actual_stages = k.shape[0]
+            if actual_stages < self.num_stages:
+                padding = jnp.zeros((self.num_stages - actual_stages, self.state_dim))
+                k = jnp.concatenate([k, padding], axis=0)
+            elif actual_stages > self.num_stages:
+                k = k[:self.num_stages]
+        else:
+            # For solvers without k (e.g., Euler), use zeros
+            k = jnp.zeros((self.num_stages, self.state_dim))
+        
+        # Write to ring buffer
+        idx = self.write_idx
+        new_ts = self.ts.at[idx].set(t0)
+        new_t_ends = self.t_ends.at[idx].set(t1)
+        new_y0s = self.y0s.at[idx].set(y0)
+        new_y1s = self.y1s.at[idx].set(y1)
+        new_ks = self.ks.at[idx].set(k)
+        
+        new_write_idx = (self.write_idx + 1) % self.capacity
+        new_total_steps = self.total_steps + 1
+        
+        return eqx.tree_at(
+            lambda h: (h.ts, h.t_ends, h.y0s, h.y1s, h.ks, h.write_idx, h.total_steps),
+            self,
+            (new_ts, new_t_ends, new_y0s, new_y1s, new_ks, new_write_idx, new_total_steps),
+        )
+    
+    def _find_segment(self, t: Float[Array, ""]) -> Int[Array, ""]:
+        """
+        Find the segment index containing time t.
+        
+        Uses the same circular buffer search logic as RingHistory.
+        """
+        is_full = self.total_steps >= self.capacity
+        start_idx = jnp.where(is_full, self.write_idx, 0)
+        count = jnp.minimum(self.total_steps, self.capacity)
+        
+        # Roll times to get logical ordering
+        shifted_ts = jnp.roll(self.ts, -start_idx)
+        search_ts = jnp.where(shifted_ts == -jnp.inf, jnp.inf, shifted_ts)
+        
+        # Binary search for segment
+        logical_idx = jnp.searchsorted(search_ts, t, side="right") - 1
+        logical_idx = jnp.clip(logical_idx, 0, jnp.maximum(0, count - 1))
+        
+        # Map back to physical index
+        physical_idx = (logical_idx + start_idx) % self.capacity
+        return physical_idx.astype(jnp.int32)
+    
+    @typechecked
+    def evaluate(self, t: Float[Array, ""], check_bounds: bool = False) -> PyTree[Array]:
+        """
+        Query history at time t using the solver's native interpolation.
+        
+        Returns a PyTree matching the original structure if created with y0,
+        otherwise returns a flat array.
+        
+        Uses the interpolation class from the solver for optimal accuracy:
+        - Euler: Linear (1st order)
+        - Heun: Cubic Hermite (3rd order)
+        - Tsit5/Dopri5: 4th order polynomial
+        - Dopri8: Higher order
+        
+        Args:
+            t: Query time (must be within stored history range)
+            check_bounds: If True, raises error when t is outside valid range.
+                         Default False for performance.
+            
+        Returns:
+            Interpolated state at time t (PyTree if treedef present, else flat array)
+            
+        Raises:
+            jax.experimental.checkify.Error: If check_bounds=True and t is
+                outside [t_min, t_max].
+        """
+        # Optional bounds validation (disabled by default for performance)
+        if check_bounds:
+            from jax.experimental import checkify
+            checkify.check(
+                t >= self.t_min,
+                "Query time {t} is before buffer start {t_min}",
+                t=t, t_min=self.t_min
+            )
+            checkify.check(
+                t <= self.t_max,
+                "Query time {t} is after buffer end {t_max}",
+                t=t, t_max=self.t_max
+            )
+        
+        idx = self._find_segment(t)
+        
+        # Extract segment data
+        t0 = self.ts[idx]
+        t1 = self.t_ends[idx]
+        y0 = self.y0s[idx]
+        y1 = self.y1s[idx]
+        k = self.ks[idx]  # Shape: (num_stages, state_dim)
+        
+        # Use the solver's interpolation class
+        # Build dense_info based on what the interpolation class expects
+        if self.uses_k:
+            dense_info = {'y0': y0, 'y1': y1, 'k': k}
+        else:
+            # For linear interpolation (Euler), only pass y0/y1
+            dense_info = {'y0': y0, 'y1': y1}
+        
+        interp = self.interpolation_cls(t0=t0, t1=t1, **dense_info)
+        
+        result_flat = interp.evaluate(t)
+        
+        # Unflatten if PyTree structure exists
+        if self.treedef is not None:
+            return jax.tree.unflatten(self.treedef, self._split_flat_array(result_flat))
+        else:
+            return result_flat
+    
+    def _split_flat_array(self, flat: Float[Array, "state_dim"]) -> list[Array]:
+        """
+        Split a flattened array back into leaves matching the treedef.
+        
+        Helper method for unflattening.
+        """
+        if self.treedef is None or self.leaf_shapes is None:
+            return [flat]
+        
+        # Split the flat array according to precomputed leaf sizes
+        leaves = []
+        offset = 0
+        for shape, size in zip(self.leaf_shapes, self.leaf_sizes):
+            leaf_flat = flat[offset:offset + size]
+            leaves.append(leaf_flat.reshape(shape))
+            offset += size
+        
+        return leaves
+    
+    @eqx.filter_jit
+    @typechecked
+    def evaluate_derivative(self, t: Float[Array, ""], check_bounds: bool = False) -> Float[Array, "state_dim"]:
+        """
+        Query history derivative y'(t) using the solver's native interpolation.
+        
+        Args:
+            t: Query time
+            check_bounds: If True, raises error when t is outside valid range.
+            
+        Returns:
+            Interpolated derivative state at time t
+        """
+        # Optional bounds validation
+        if check_bounds:
+            from jax.experimental import checkify
+            checkify.check(
+                t >= self.t_min,
+                "Query time {t} is before buffer start {t_min}",
+                t=t, t_min=self.t_min
+            )
+            checkify.check(
+                t <= self.t_max,
+                "Query time {t} is after buffer end {t_max}",
+                t=t, t_max=self.t_max
+            )
+            
+        idx = self._find_segment(t)
+        
+        # Extract segment data
+        t0 = self.ts[idx]
+        t1 = self.t_ends[idx]
+        y0 = self.y0s[idx]
+        y1 = self.y1s[idx]
+        k = self.ks[idx]
+        
+        # Build interpolation object
+        if self.uses_k:
+            dense_info = {'y0': y0, 'y1': y1, 'k': k}
+        else:
+            dense_info = {'y0': y0, 'y1': y1}
+        
+        interp = self.interpolation_cls(t0=t0, t1=t1, **dense_info)
+        
+        # Check if native derivative method exists
+        if hasattr(interp, 'derivative'):
+            return interp.derivative(t)
+        else:
+            # Fallback to AD if needed (though Diffrax interpolations should have it)
+            return jax.jacfwd(interp.evaluate)(t)
+    
+    @property
+    def t_min(self) -> Float[Array, ""]:
+        """Earliest time in the buffer."""
+        is_full = self.total_steps >= self.capacity
+        start_idx = jnp.where(is_full, self.write_idx, 0)
+        return self.ts[start_idx]
+    
+    @property
+    def t_max(self) -> Float[Array, ""]:
+        """Latest time in the buffer (end of last segment)."""
+        last_idx = (self.write_idx - 1) % self.capacity
+        return self.t_ends[last_idx]
+
+
+# =============================================================================
+# CompositeHistory: Combines function + computed history
+# =============================================================================
+
+class CompositeHistory(eqx.Module):
+    """
+    Combines a user-provided initial history function with computed history.
+    
+    For DDEs, the history φ(t) for t < t0 is typically given analytically,
+    while history for t >= t0 is computed during the solve. This class
+    seamlessly handles both regions.
+    
+    Example:
+        >>> initial = FunctionHistory(lambda t: jnp.array([1.0, 0.0]), state_dim=2)
+        >>> computed = DenseHistory.create(capacity=100, state_dim=2)
+        >>> history = CompositeHistory(initial, computed, t0=0.0)
+        >>> 
+        >>> history.evaluate(-1.0)  # Uses initial (function)
+        >>> history.evaluate(0.5)   # Uses computed (dense)
+    """
+    initial_history: FunctionHistory
+    computed_history: DenseHistory
+    t0: Float[Array, ""]
+    
+    @typechecked
+    def evaluate(self, t: Float[Array, ""]) -> Float[Array, "dim"]:
+        """
+        Evaluate history at time t, dispatching to appropriate source.
+        
+        Args:
+            t: Query time
+            
+        Returns:
+            State at time t from either initial or computed history
+        """
+        return jax.lax.cond(
+            t < self.t0,
+            lambda: self.initial_history.evaluate(t),
+            lambda: self.computed_history.evaluate(t),
+        )
+
+    @typechecked
+    def evaluate_derivative(self, t: Float[Array, ""]) -> Float[Array, "dim"]:
+        """
+        Evaluate history derivative at time t, dispatching to appropriate source.
+        
+        Args:
+            t: Query time
+            
+        Returns:
+            State derivative at time t
+        """
+        return jax.lax.cond(
+            t < self.t0,
+            lambda: self.initial_history.evaluate_derivative(t),
+            lambda: self.computed_history.evaluate_derivative(t),
+        )
+    
+    @typechecked
+    def update(
+        self,
+        t0: Float[Array, ""],
+        t1: Float[Array, ""],
+        dense_info: dict[str, Any],
+    ) -> "CompositeHistory":
+        """
+        Update the computed history portion.
+        
+        Args:
+            t0: Step start time
+            t1: Step end time
+            dense_info: Dict from solver.step()
+            
+        Returns:
+            New CompositeHistory with updated computed_history
+        """
+        new_computed = self.computed_history.update(t0, t1, dense_info)
+        return eqx.tree_at(
+            lambda h: h.computed_history,
+            self,
+            new_computed,
+        )
+"""
+InterpolationHistory: Wraps a Diffrax interpolation object as a history source.
+
+This enables "Chained History" for DDEs:
+1. Solve for time window [t0, t1] -> get Solution
+2. Wrap solution.interpolation in InterpolationHistory
+3. Use as initial_history for [t1, t2]
+
+This allows handling unbounded history (variable delays) without complex paging logic.
+"""
+
+import jax
+import jax.numpy as jnp
+import equinox as eqx
+import diffrax
+from typing import Optional
+from jaxtyping import Array, Float
+
+from ._typing import typechecked
+
+__all__ = ["InterpolationHistory"]
+
+class InterpolationHistory(eqx.Module):
+    """
+    Wraps a Diffrax DenseInterpolation object to comply with the AbstractHistory protocol.
+    """
+    interpolation: diffrax.DenseInterpolation
+    state_dim: int = eqx.field(static=True)
+    
+    def __check_init__(self):
+        """Validate initialization parameters."""
+        if self.state_dim <= 0:
+            raise ValueError(f"state_dim must be positive, got {self.state_dim}")
+    
+    @typechecked
+    def evaluate(self, t: Float[Array, ""]) -> Float[Array, "dim"]:
+        """
+        Evaluate the history at time t using the underlying interpolation.
+        """
+        # DenseInterpolation returns (dim,) or (1, dim)? 
+        # Usually it returns vectors for vector ODEs.
+        result = self.interpolation.evaluate(t)
+        return jnp.atleast_1d(result).reshape(self.state_dim)
+
+    @typechecked
+    def evaluate_derivative(self, t: Float[Array, ""]) -> Float[Array, "dim"]:
+        """
+        Evaluate the derivative at time t.
+        """
+        # Check for native derivative method (Diffrax interpolations should have this)
+        if hasattr(self.interpolation, 'derivative'):
+            result = self.interpolation.derivative(t)
+        else:
+            # Fallback to autograd if necessary (shouldn't be for standard solvers)
+            result = jax.jacfwd(self.interpolation.evaluate)(t)
+            
+        return jnp.atleast_1d(result).reshape(self.state_dim)
+"""
+StackedInterpolationHistory: Wraps a stack of Diffrax interpolations as a single history.
+
+This is the core component for "Paged History" or "JIT-Chained" DDE solving.
+When using jax.lax.scan to solve a DDE in chunks, the output is a "stack" of solutions.
+This class wraps that stack and automatically routes evaluate(t) to the correct chunk.
+"""
+
+import jax
+import jax.numpy as jnp
+import equinox as eqx
+import diffrax
+from jaxtyping import Array, Float
+
+from ._typing import typechecked
+
+__all__ = ["StackedInterpolationHistory"]
+
+class StackedInterpolationHistory(eqx.Module):
+    """
+    Wraps a set of "stacked" DenseInterpolation objects (e.g. from jax.vmap or jax.lax.scan).
+    
+    Attributes:
+        stacked_interpolation: The interpolation object where leaves have shape (num_chunks, ...).
+        t_start: Global start time of the first chunk.
+        chunk_size: Duration of each chunk (assumed uniform).
+        num_chunks: Number of chunks in the stack.
+        state_dim: Dimension of the state vector.
+    """
+    stacked_interpolation: diffrax.DenseInterpolation
+    t_start: Float[Array, ""]
+    chunk_size: Float[Array, ""]
+    num_chunks: int = eqx.field(static=True)
+    state_dim: int = eqx.field(static=True)
+    
+    def __check_init__(self):
+        """Validate initialization parameters."""
+        if self.num_chunks <= 0:
+            raise ValueError(f"num_chunks must be positive, got {self.num_chunks}")
+        if self.state_dim <= 0:
+            raise ValueError(f"state_dim must be positive, got {self.state_dim}")
+    
+    @typechecked
+    def evaluate(self, t: Float[Array, ""]) -> Float[Array, "dim"]:
+        """
+        Evaluate the history at time t by selecting the correct chunk.
+        """
+        # 1. Calculate chunk index
+        # We use a small epsilon to handle boundary cases or round-off
+        rel_t = t - self.t_start
+        chunk_idx = jnp.floor(rel_t / self.chunk_size).astype(int)
+        
+        # 2. Key: Clip index to valid range.
+        # This handles cases where we might query slightly past the end or before start
+        # (though typically history is queried for past).
+        chunk_idx = jnp.clip(chunk_idx, 0, self.num_chunks - 1)
+        
+        # 3. Extract the slice for this chunk
+        # We need to slice the PyTree of the interpolation object.
+        # DenseInterpolation leaves are arrays. We want leaf[chunk_idx].
+        def slice_leaf(leaf):
+            # Dynamic slicing in JAX: leaf[chunk_idx]
+            # Since chunk_idx is a tracer, this generates a dynamic_slice or gather.
+            return leaf[chunk_idx]
+            
+        local_interp = jax.tree_util.tree_map(slice_leaf, self.stacked_interpolation)
+        
+        # 4. Evaluate the extracted interpolation
+        result = local_interp.evaluate(t)
+        return jnp.atleast_1d(result).reshape(self.state_dim)
+
+    @typechecked
+    def evaluate_derivative(self, t: Float[Array, ""]) -> Float[Array, "dim"]:
+        """
+        Evaluate the derivative at time t.
+        """
+        rel_t = t - self.t_start
+        chunk_idx = jnp.floor(rel_t / self.chunk_size).astype(int)
+        chunk_idx = jnp.clip(chunk_idx, 0, self.num_chunks - 1)
+        
+        def slice_leaf(leaf):
+            return leaf[chunk_idx]
+            
+        local_interp = jax.tree_util.tree_map(slice_leaf, self.stacked_interpolation)
+        
+        # Check for native derivative
+        if hasattr(local_interp, 'derivative'):
+            result = local_interp.derivative(t)
+        else:
+            result = jax.jacfwd(local_interp.evaluate)(t)
+            
+        return jnp.atleast_1d(result).reshape(self.state_dim)
